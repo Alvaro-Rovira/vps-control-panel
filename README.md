@@ -56,7 +56,7 @@ notificaciones (Telegram, correo, etc.).
 ## Arquitectura
 
 ```mermaid
-flowchart LR
+flowchart TB
     user(["Navegador"]) -->|"HTTPS :443"| caddy
 
     subgraph vps["VPS · Ubuntu 24.04 · UFW: solo 22, 80 y 443"]

@@ -1,0 +1,43 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    instance_name: roviradev-vps
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # CPU, RAM, disco, carga... del servidor
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+        labels:
+          host: roviradev-vps
+
+  # CPU, RAM y red de cada contenedor (mosca, horario-bot, horario-stt y el propio panel)
+  - job_name: cadvisor
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["cadvisor:8080"]
+    metric_relabel_configs:
+      # solo contenedores con nombre (fuera los cgroups del sistema)
+      - source_labels: [name]
+        regex: ""
+        action: drop
+      # contenedores temporales de scripts/screenshots.sh
+      - source_labels: [name]
+        regex: panel-(grafana-shot|screenshot)
+        action: drop
+
+  # Estado de cada monitor de Uptime Kuma (arriba/abajo, latencia, días de certificado).
+  # Necesita una API key de Kuma en secrets/kuma_api_key (ver README). Mientras el fichero esté
+  # vacío, este target aparece como caído en Prometheus y el resto sigue funcionando.
+  - job_name: uptime-kuma
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["uptime-kuma:3001"]
+    basic_auth:
+      username: prometheus          # Kuma ignora el usuario: solo valida la API key
+      password_file: /etc/prometheus/kuma_api_key

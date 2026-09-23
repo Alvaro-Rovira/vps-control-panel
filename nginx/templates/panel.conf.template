@@ -1,0 +1,136 @@
+# Plantilla: al arrancar, la imagen oficial de nginx sustituye ${PANEL_DOMAIN}, ${STATUS_DOMAIN}
+# y ${EDGE_GATEWAY} y la deja en /etc/nginx/conf.d/panel.conf.
+#
+#   Internet ──HTTPS──> Caddy (host) ──HTTP──> 127.0.0.1:8080 ──> este nginx ──> grafana / uptime-kuma
+
+# ── IP real del cliente ─────────────────────────────────────────────────────────────────────────────
+# Caddy llega a través del proxy de Docker, cuya IP de origen es la puerta de enlace de la red "edge".
+# Solo a ella se le cree la cabecera X-Forwarded-For (Caddy la reescribe, no la hereda del cliente).
+set_real_ip_from ${EDGE_GATEWAY};
+real_ip_header   X-Forwarded-For;
+real_ip_recursive on;
+
+# ── Ajustes generales ───────────────────────────────────────────────────────────────────────────────
+server_tokens off;
+client_max_body_size 10m;
+
+# DNS interno de Docker: resolver los upstreams en cada petición permite que nginx arranque (y siga
+# vivo) aunque Grafana o Kuma se estén reiniciando.
+resolver 127.0.0.11 valid=30s ipv6=off;
+
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+# El esquema original lo decide Caddy (siempre https desde fuera).
+map $http_x_forwarded_proto $forwarded_proto {
+    default $http_x_forwarded_proto;
+    ''      $scheme;
+}
+
+# Límite de intentos de login en Grafana: solo cuenta los POST (ver la página de login no gasta cupo).
+map $request_method $grafana_login_key {
+    POST    $binary_remote_addr;
+    default "";
+}
+limit_req_zone $grafana_login_key zone=grafana_login:10m rate=10r/m;
+limit_req_status 429;
+
+# Formato con el Host (hay dos subdominios). Se activa dentro de cada server: así sustituye al
+# access_log de la imagen en vez de sumarse a él (cada petición saldría dos veces).
+log_format panel '$remote_addr - $remote_user [$time_local] "$host" "$request" $status $body_bytes_sent '
+                 '"$http_referer" "$http_user_agent" rt=$request_time';
+
+# ── Por defecto: cualquier otro Host se corta sin respuesta ─────────────────────────────────────────
+server {
+    listen 80 default_server;
+    server_name _;
+    access_log /var/log/nginx/access.log panel;
+
+    # healthcheck del contenedor
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    location / {
+        return 444;
+    }
+}
+
+# ── Grafana: el panel ───────────────────────────────────────────────────────────────────────────────
+server {
+    listen 80;
+    server_name ${PANEL_DOMAIN};
+    access_log /var/log/nginx/access.log panel;
+
+    set $grafana http://grafana:3000;
+
+    # X-Frame-Options y X-Content-Type-Options ya los pone Grafana: aquí solo lo que le falta
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $forwarded_proto;
+
+    location / {
+        proxy_pass $grafana;
+    }
+
+    location = /login {
+        limit_req zone=grafana_login burst=5 nodelay;
+        proxy_pass $grafana;
+    }
+
+    # Grafana Live (actualizaciones en tiempo real) usa WebSocket. Ojo: al definir proxy_set_header
+    # aquí se pierden los heredados del server, así que se repiten todos.
+    location /api/live/ {
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 1h;
+        proxy_pass $grafana;
+    }
+}
+
+# ── Uptime Kuma: disponibilidad de los servicios ────────────────────────────────────────────────────
+# Va en su propio subdominio porque Uptime Kuma no admite servirse bajo una subruta (/status).
+server {
+    listen 80;
+    server_name ${STATUS_DOMAIN};
+    access_log /var/log/nginx/access.log panel;
+
+    set $kuma http://uptime-kuma:3001;
+
+    # Uptime Kuma no envía cabeceras de seguridad propias
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+    location / {
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        # la interfaz de Kuma funciona sobre socket.io (WebSocket)
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 1h;
+        proxy_pass $kuma;
+    }
+
+    # Las métricas de Kuma son solo para Prometheus, por la red interna
+    location = /metrics {
+        return 404;
+    }
+}

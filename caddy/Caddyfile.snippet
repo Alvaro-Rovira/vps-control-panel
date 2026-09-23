@@ -1,0 +1,10 @@
+# Añadir a /etc/caddy/Caddyfile (Caddy en el host). Caddy obtiene y renueva el certificado HTTPS
+# de cada subdominio y le pasa el tráfico a nginx, que solo escucha en 127.0.0.1:8080.
+
+panel.roviradev.duckdns.org, status.roviradev.duckdns.org {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8080
+	log {
+		output file /var/log/caddy/panel.log
+	}
+}

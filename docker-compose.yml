@@ -1,0 +1,190 @@
+# Panel de control del VPS: Nginx + Grafana + Prometheus + node-exporter + cAdvisor + Uptime Kuma.
+#
+# Caddy (en el host) termina el HTTPS y envía los subdominios del panel a Nginx (127.0.0.1:8080).
+# Nada de este proyecto escucha en una IP pública: ni un solo puerto sale de 127.0.0.1.
+#
+#   docker compose -p panel up -d
+name: panel
+
+x-logging: &logging
+  driver: json-file
+  options: {max-size: "10m", max-file: "3"}
+
+x-hardening: &hardening
+  restart: unless-stopped
+  logging: *logging
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  # ── Entrada ───────────────────────────────────────────────────────────────────────────────────────
+  nginx:
+    <<: *hardening
+    image: nginx:1.30.5-alpine
+    container_name: panel-nginx
+    ports:
+      - "127.0.0.1:8080:80"          # solo Caddy (host) llega aquí
+    environment:
+      PANEL_DOMAIN: ${PANEL_DOMAIN}
+      STATUS_DOMAIN: ${STATUS_DOMAIN}
+      EDGE_GATEWAY: ${EDGE_GATEWAY:-172.30.10.1}
+    volumes:
+      - ./nginx/templates:/etc/nginx/templates:ro   # envsubst -> /etc/nginx/conf.d al arrancar
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    networks: [edge]
+    depends_on: [grafana, uptime-kuma]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+    mem_limit: 128m
+    cpus: 0.5
+
+  # ── Visualización ─────────────────────────────────────────────────────────────────────────────────
+  grafana:
+    <<: *hardening
+    image: grafana/grafana:13.2.2
+    container_name: panel-grafana
+    environment:
+      GF_SERVER_ROOT_URL: https://${PANEL_DOMAIN}/
+      GF_SERVER_DOMAIN: ${PANEL_DOMAIN}
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_USERS_DEFAULT_LANGUAGE: es-ES
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/vps-overview.json
+      TZ: ${TZ:-Europe/Madrid}
+    secrets: [grafana_admin_password]
+    volumes:
+      - grafana-data:/var/lib/grafana
+      # solo estas dos carpetas: el resto (alerting, plugins...) se quedan vacías como vienen en la imagen
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    networks: [edge, monitoring]
+    depends_on: [prometheus]
+    mem_limit: 1g                  # en reposo ~250 MB, pero al arrancar Grafana 13 pasa de 512 MB (OOM)
+    cpus: 1.0
+
+  # ── Métricas ──────────────────────────────────────────────────────────────────────────────────────
+  prometheus:
+    <<: *hardening
+    image: prom/prometheus:v3.14.0
+    container_name: panel-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-30d}
+      - --storage.tsdb.retention.size=5GB
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./secrets/kuma_api_key:/etc/prometheus/kuma_api_key:ro
+      - prometheus-data:/prometheus
+    networks: [monitoring]      # red interna: sin salida a Internet ni puertos publicados
+    mem_limit: 1g
+    cpus: 1.0
+
+  node-exporter:
+    <<: *hardening
+    image: prom/node-exporter:v1.12.1
+    container_name: panel-node-exporter
+    command:
+      - --path.rootfs=/host
+      - --path.udev.data=/host/run/udev/data
+      # La red del contenedor no es la del host: estas cifras serían engañosas. El tráfico por
+      # servicio lo da cAdvisor (ver README, «Decisiones de diseño»).
+      - --no-collector.netdev
+      - --no-collector.netstat
+      - --no-collector.sockstat
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|run|sys|var/lib/docker/.+|var/lib/containerd/.+)($|/)
+    pid: host
+    read_only: true
+    volumes:
+      - /:/host:ro,rslave
+    networks: [monitoring]
+    mem_limit: 128m
+    cpus: 0.5
+
+  cadvisor:
+    <<: *hardening
+    image: ghcr.io/google/cadvisor:0.60.6
+    container_name: panel-cadvisor
+    command:
+      - --docker_only=true
+      - --housekeeping_interval=30s
+      - --store_container_labels=false
+      - --whitelisted_container_labels=com.docker.compose.project,com.docker.compose.service
+      - --disable_metrics=advtcp,cpu_topology,cpuset,hugetlb,memory_numa,percpu,perf_event,process,referenced_memory,resctrl,sched,tcp,udp
+    privileged: true            # necesario para leer cgroups y la red de cada contenedor
+    devices: ["/dev/kmsg"]
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro     # docker.sock y containerd.sock (el conector de Docker usa los dos)
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    networks: [monitoring]
+    mem_limit: 256m
+    cpus: 0.5
+
+  # ── Disponibilidad ────────────────────────────────────────────────────────────────────────────────
+  uptime-kuma:
+    <<: *hardening
+    image: louislam/uptime-kuma:2.5.5
+    container_name: panel-uptime-kuma
+    ports:
+      - "127.0.0.1:3001:3001"     # acceso de emergencia / primera configuración por túnel SSH
+    environment:
+      TZ: ${TZ:-Europe/Madrid}
+    volumes:
+      - kuma-data:/app/data
+    networks:
+      - edge            # salida a Internet para comprobar las URLs públicas
+      - monitoring      # Prometheus lee su /metrics
+      - docker-api      # estado de los contenedores vía docker-socket-proxy (solo lectura)
+      - bot             # llega al healthcheck interno del servicio de voz del bot
+    mem_limit: 512m
+    cpus: 1.0
+
+  docker-socket-proxy:
+    <<: *hardening
+    image: tecnativa/docker-socket-proxy:v0.5.0
+    container_name: panel-docker-socket-proxy
+    environment:
+      CONTAINERS: 1      # solo GET /containers/*; todo lo demás (POST, exec, images...) queda denegado
+      POST: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [docker-api]
+    mem_limit: 64m
+    cpus: 0.25
+
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: ${EDGE_SUBNET:-172.30.10.0/24}
+          gateway: ${EDGE_GATEWAY:-172.30.10.1}
+  monitoring:
+    internal: true
+  docker-api:
+    internal: true
+  bot:
+    external: true
+    name: ${BOT_NETWORK:-horario-bot_default}
+
+volumes:
+  grafana-data:
+  prometheus-data:
+  kuma-data:
+
+secrets:
+  grafana_admin_password:
+    file: ./secrets/grafana_admin_password
